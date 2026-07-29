@@ -1,0 +1,304 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ================================================================= -->
+<!-- 3CX Server Side CRM Integration Template : RepairShopr            -->
+<!-- ================================================================= -->
+<!-- Purpose: On an inbound call, look up the caller number in         -->
+<!-- RepairShopr and display the matching customer in the 3CX client.   -->
+<!--                                                                    -->
+<!-- Matching model: RepairShopr stores an account as a "Customer".    -->
+<!-- The general search (query param) matches the Customer's own        -->
+<!-- phone and mobile fields. IMPORTANT SCOPE NOTE: RepairShopr's       -->
+<!-- customer search indexes contact NAME and contact EMAIL, but does   -->
+<!-- NOT index contact PHONE numbers, and the REST contacts endpoint    -->
+<!-- can only be filtered by customer_id (there is no contact phone     -->
+<!-- search). Therefore this template matches a caller only when the    -->
+<!-- number is stored on the Customer record itself. A number stored    -->
+<!-- solely on a sub-Contact will NOT resolve through this method.      -->
+<!--                                                                    -->
+<!-- Contacts array: the returned Customer JSON includes a nested       -->
+<!-- "contacts" array. The first contact's phone and mobile are mapped  -->
+<!-- into PhoneBusiness2 / PhoneMobile2 purely to enrich the displayed  -->
+<!-- record. This is display enrichment only; it does not enable        -->
+<!-- matching on contact numbers (see scope note above). 3CX cannot     -->
+<!-- extract array elements by position, so only the first contact is   -->
+<!-- shown.                                                             -->
+<!--                                                                    -->
+<!-- AUTH: RepairShopr REST API v1 accepts the API key as the query     -->
+<!-- parameter api_key (must be the first query parameter). No custom   -->
+<!-- header is required, so Authentication Type is "No".                -->
+<!-- Alternative supported by RepairShopr: Authorization: Bearer TOKEN  -->
+<!-- header. To use that instead, set Authentication Type="No" and add  -->
+<!-- a Headers block with Key="Authorization" value "Bearer [ApiKey]"    -->
+<!-- to each Request, and remove api_key from the Url.                  -->
+<!--                                                                    -->
+<!-- NUMBER FORMAT (Australia / +61):                                  -->
+<!-- Inbound calls arrive in E.164 form (e.g. +61412345678) but the     -->
+<!-- same number is usually stored nationally (0412345678). To make      -->
+<!-- both forms converge, Prefix="Off" drops the + / 00 and MaxLength=9  -->
+<!-- keeps the last 9 digits (the national significant number without    -->
+<!-- the trunk 0). Example: +61412345678 and 0412345678 both reduce to   -->
+<!-- 412345678; +61298765432 and 0298765432 both reduce to 298765432.    -->
+<!--                                                                    -->
+<!-- IMPORTANT re: inconsistent data. This only fixes the country-code  -->
+<!-- prefix. If phone numbers are stored with inconsistent spacing or    -->
+<!-- punctuation (0412 345 678, 0412-345-678, +61 412 345 678), a match  -->
+<!-- also depends on whether RepairShopr strips that formatting before   -->
+<!-- comparing. That behaviour is not documented, so TEST IT (see the    -->
+<!-- self-test block above the phone lookup scenario) and, if matches    -->
+<!-- are unreliable, either clean up the stored formatting or switch to  -->
+<!-- the callerid endpoint, which normalises numbers internally.         -->
+<!--                                                                    -->
+<!-- VERIFY ON YOUR INSTANCE: This template was built from RepairShopr  -->
+<!-- API documentation. Because RepairShopr search behaviour can vary   -->
+<!-- by account, test the phone lookup against a known customer and a   -->
+<!-- known contact after upload, and adjust MaxLength/Prefix if needed. -->
+<!-- ================================================================= -->
+<Crm Name="RepairShopr" Version="1" Country="Global" SupportsEmojis="true">
+
+  <!-- Australia: drop the + / 00 prefix and keep the last 9 digits   -->
+  <!-- so E.164 (+61...) and national (0...) forms match the same way. -->
+  <!-- If you operate outside Australia, change MaxLength to your      -->
+  <!-- national significant number length (e.g. 10 for North America). -->
+  <Number Prefix="Off" MaxLength="9" />
+
+  <!-- RepairShopr documents a general API rate limit; no explicit    -->
+  <!-- concurrent request ceiling is published, so use the default 2. -->
+  <Connection MaxConcurrentRequests="2" />
+
+  <!-- ============================================================= -->
+  <!-- User configurable settings (set from 3CX Management Console). -->
+  <!-- Defaults are empty because they are unique to each account.   -->
+  <!-- ============================================================= -->
+  <Parameters>
+    <Parameter Name="CrmApiUrl" Type="String" Parent="General Configuration" Editor="String" Title="RepairShopr API URL (https://YOURSUBDOMAIN.repairshopr.com/api/v1)" Validation="" Default="" ListValues="" RequestUrl="" RequestUrlParameters="" ResponseScenario="" />
+    <Parameter Name="CrmContactUrl" Type="String" Parent="General Configuration" Editor="String" Title="RepairShopr Base URL (https://YOURSUBDOMAIN.repairshopr.com)" Validation="" Default="" ListValues="" RequestUrl="" RequestUrlParameters="" ResponseScenario="" />
+    <Parameter Name="ApiKey" Type="Password" Parent="General Configuration" Editor="String" Title="API Key" Validation="" Default="" ListValues="" RequestUrl="" RequestUrlParameters="" ResponseScenario="" />
+  </Parameters>
+
+  <!-- API key is supplied as the api_key query parameter, so no      -->
+  <!-- built in authentication mechanism is needed.                   -->
+  <Authentication Type="No" />
+
+  <Scenarios>
+
+    <!-- ========================================================= -->
+    <!-- Scenario 1 (mandatory) : Contact lookup by phone number.  -->
+    <!-- Empty Id marks this as the inbound caller ID lookup.      -->
+    <!-- ========================================================= -->
+    <!-- SELF-TEST (do this before trusting the integration):      -->
+    <!-- Take a known customer whose stored number is 0412345678    -->
+    <!-- and paste this in a browser, replacing SUB and KEY:        -->
+    <!--   https://SUB.repairshopr.com/api/v1/customers.json?api_key=KEY&query=412345678 -->
+    <!-- If the customer is returned, the default query search below  -->
+    <!-- works. Repeat with a number that is stored WITH spaces        -->
+    <!-- (e.g. 0412 345 678) to confirm formatting does not block it.  -->
+    <!-- If the spaced number fails, swap the Url below for the        -->
+    <!-- contains predicate (already escaped for 3CX):                 -->
+    <!--   Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;q{{phone_or_mobile_cont}}=[Number]" -->
+    <!-- which forces a LIKE contains match on phone OR mobile. If      -->
+    <!-- neither reliably matches your data, the stored formatting is   -->
+    <!-- too inconsistent for a string search and the callerid          -->
+    <!-- endpoint (which normalises internally) is the better path.     -->
+    <Scenario Id="" Type="REST">
+      <Request SkipIf="" Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;query=[Number]" MessagePasses="0" Message="" RequestContentType="" RequestEncoding="UrlEncoded" RequestType="Get" ResponseType="Json" />
+      <!-- Passes only when at least one customer record was returned. -->
+      <Rules>
+        <Rule Type="Any" Ethalon="">customers.id</Rule>
+      </Rules>
+      <!-- Map response fields. Paths are absolute from the JSON root. -->
+      <!-- customers is the results array; the first record is used.   -->
+      <Variables>
+        <Variable Name="ContactId" Path="customers.id"><Filter /></Variable>
+        <Variable Name="FirstName" Path="customers.firstname"><Filter /></Variable>
+        <Variable Name="LastName" Path="customers.lastname"><Filter /></Variable>
+        <Variable Name="CompanyName" Path="customers.business_name"><Filter /></Variable>
+        <Variable Name="Email" Path="customers.email"><Filter /></Variable>
+        <Variable Name="PhoneBusiness" Path="customers.phone"><Filter /></Variable>
+        <Variable Name="PhoneMobile" Path="customers.mobile"><Filter /></Variable>
+        <!-- First Contact of the Customer (display enrichment only):  -->
+        <!-- select the first element that has a non empty phone/mobile.-->
+        <Variable Name="ContactPhone" Path="customers.contacts.phone"><Filter><Rule Type="Any" Ethalon="">customers.contacts.phone</Rule></Filter></Variable>
+        <Variable Name="ContactMobile" Path="customers.contacts.mobile"><Filter><Rule Type="Any" Ethalon="">customers.contacts.mobile</Rule></Filter></Variable>
+      </Variables>
+      <Outputs AllowEmpty="true">
+        <Output Type="EntityId" Value="[ContactId]" Passes="1" />
+        <Output Type="EntityType" Value="Person" Passes="0" />
+        <Output Type="FirstName" Value="[FirstName]" Passes="1" />
+        <Output Type="LastName" Value="[LastName]" Passes="1" />
+        <Output Type="CompanyName" Value="[CompanyName]" Passes="1" />
+        <Output Type="Email" Value="[Email]" Passes="1" />
+        <Output Type="PhoneBusiness" Value="[PhoneBusiness]" Passes="1" />
+        <Output Type="PhoneMobile" Value="[PhoneMobile]" Passes="1" />
+        <!-- First contact numbers shown as extra numbers on the record. -->
+        <Output Type="PhoneBusiness2" Value="[ContactPhone]" Passes="1" />
+        <Output Type="PhoneMobile2" Value="[ContactMobile]" Passes="1" />
+        <Output Type="ContactUrl" Value="[CrmContactUrl]/customers/[ContactId]" Passes="1" />
+      </Outputs>
+    </Scenario>
+
+    <!-- ========================================================= -->
+    <!-- Scenario 2 : Contact lookup by email (Live Chat, etc.).   -->
+    <!-- ========================================================= -->
+    <Scenario Id="LookupByEmail" Type="REST">
+      <Request SkipIf="" Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;query=[Email]" MessagePasses="0" Message="" RequestContentType="" RequestEncoding="UrlEncoded" RequestType="Get" ResponseType="Json" />
+      <Rules>
+        <Rule Type="Any" Ethalon="">customers.id</Rule>
+      </Rules>
+      <Variables>
+        <Variable Name="ContactId" Path="customers.id"><Filter /></Variable>
+        <Variable Name="FirstName" Path="customers.firstname"><Filter /></Variable>
+        <Variable Name="LastName" Path="customers.lastname"><Filter /></Variable>
+        <Variable Name="CompanyName" Path="customers.business_name"><Filter /></Variable>
+        <Variable Name="Email" Path="customers.email"><Filter /></Variable>
+        <Variable Name="PhoneBusiness" Path="customers.phone"><Filter /></Variable>
+        <Variable Name="PhoneMobile" Path="customers.mobile"><Filter /></Variable>
+        <Variable Name="ContactPhone" Path="customers.contacts.phone"><Filter><Rule Type="Any" Ethalon="">customers.contacts.phone</Rule></Filter></Variable>
+        <Variable Name="ContactMobile" Path="customers.contacts.mobile"><Filter><Rule Type="Any" Ethalon="">customers.contacts.mobile</Rule></Filter></Variable>
+      </Variables>
+      <Outputs AllowEmpty="false">
+        <Output Type="EntityId" Value="[ContactId]" Passes="1" />
+        <Output Type="EntityType" Value="Person" Passes="0" />
+        <Output Type="FirstName" Value="[FirstName]" Passes="1" />
+        <Output Type="LastName" Value="[LastName]" Passes="1" />
+        <Output Type="CompanyName" Value="[CompanyName]" Passes="1" />
+        <Output Type="Email" Value="[Email]" Passes="1" />
+        <Output Type="PhoneBusiness" Value="[PhoneBusiness]" Passes="1" />
+        <Output Type="PhoneMobile" Value="[PhoneMobile]" Passes="1" />
+        <Output Type="PhoneBusiness2" Value="[ContactPhone]" Passes="1" />
+        <Output Type="PhoneMobile2" Value="[ContactMobile]" Passes="1" />
+        <Output Type="ContactUrl" Value="[CrmContactUrl]/customers/[ContactId]" Passes="1" />
+      </Outputs>
+    </Scenario>
+
+    <!-- ========================================================= -->
+    <!-- Scenarios 3 to 6 : Web Client contact search.             -->
+    <!-- RepairShopr uses a single general "query" search that      -->
+    <!-- covers name, business name, email and phone, so each       -->
+    <!-- field variant points at the same endpoint with [SearchText].-->
+    <!-- ========================================================= -->
+    <Scenario Id="SearchContacts_FullName" Type="REST">
+      <Request SkipIf="" Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;query=[SearchText]" MessagePasses="0" Message="" RequestContentType="" RequestEncoding="UrlEncoded" RequestType="Get" ResponseType="Json" />
+      <Rules>
+        <Rule Type="Any" Ethalon="">customers.id</Rule>
+      </Rules>
+      <Variables>
+        <Variable Name="ContactId" Path="customers.id"><Filter /></Variable>
+        <Variable Name="FirstName" Path="customers.firstname"><Filter /></Variable>
+        <Variable Name="LastName" Path="customers.lastname"><Filter /></Variable>
+        <Variable Name="CompanyName" Path="customers.business_name"><Filter /></Variable>
+        <Variable Name="Email" Path="customers.email"><Filter /></Variable>
+        <Variable Name="PhoneBusiness" Path="customers.phone"><Filter /></Variable>
+        <Variable Name="PhoneMobile" Path="customers.mobile"><Filter /></Variable>
+        <Variable Name="ContactPhone" Path="customers.contacts.phone"><Filter><Rule Type="Any" Ethalon="">customers.contacts.phone</Rule></Filter></Variable>
+        <Variable Name="ContactMobile" Path="customers.contacts.mobile"><Filter><Rule Type="Any" Ethalon="">customers.contacts.mobile</Rule></Filter></Variable>
+      </Variables>
+      <Outputs AllowEmpty="false">
+        <Output Type="EntityId" Value="[ContactId]" Passes="1" />
+        <Output Type="EntityType" Value="Person" Passes="0" />
+        <Output Type="FirstName" Value="[FirstName]" Passes="1" />
+        <Output Type="LastName" Value="[LastName]" Passes="1" />
+        <Output Type="CompanyName" Value="[CompanyName]" Passes="1" />
+        <Output Type="Email" Value="[Email]" Passes="1" />
+        <Output Type="PhoneBusiness" Value="[PhoneBusiness]" Passes="1" />
+        <Output Type="PhoneMobile" Value="[PhoneMobile]" Passes="1" />
+        <Output Type="PhoneBusiness2" Value="[ContactPhone]" Passes="1" />
+        <Output Type="PhoneMobile2" Value="[ContactMobile]" Passes="1" />
+        <Output Type="ContactUrl" Value="[CrmContactUrl]/customers/[ContactId]" Passes="1" />
+      </Outputs>
+    </Scenario>
+
+    <Scenario Id="SearchContacts_Company" Type="REST">
+      <Request SkipIf="" Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;query=[SearchText]" MessagePasses="0" Message="" RequestContentType="" RequestEncoding="UrlEncoded" RequestType="Get" ResponseType="Json" />
+      <Rules>
+        <Rule Type="Any" Ethalon="">customers.id</Rule>
+      </Rules>
+      <Variables>
+        <Variable Name="ContactId" Path="customers.id"><Filter /></Variable>
+        <Variable Name="FirstName" Path="customers.firstname"><Filter /></Variable>
+        <Variable Name="LastName" Path="customers.lastname"><Filter /></Variable>
+        <Variable Name="CompanyName" Path="customers.business_name"><Filter /></Variable>
+        <Variable Name="Email" Path="customers.email"><Filter /></Variable>
+        <Variable Name="PhoneBusiness" Path="customers.phone"><Filter /></Variable>
+        <Variable Name="PhoneMobile" Path="customers.mobile"><Filter /></Variable>
+        <Variable Name="ContactPhone" Path="customers.contacts.phone"><Filter><Rule Type="Any" Ethalon="">customers.contacts.phone</Rule></Filter></Variable>
+        <Variable Name="ContactMobile" Path="customers.contacts.mobile"><Filter><Rule Type="Any" Ethalon="">customers.contacts.mobile</Rule></Filter></Variable>
+      </Variables>
+      <Outputs AllowEmpty="false">
+        <Output Type="EntityId" Value="[ContactId]" Passes="1" />
+        <Output Type="EntityType" Value="Company" Passes="0" />
+        <Output Type="FirstName" Value="[FirstName]" Passes="1" />
+        <Output Type="LastName" Value="[LastName]" Passes="1" />
+        <Output Type="CompanyName" Value="[CompanyName]" Passes="1" />
+        <Output Type="Email" Value="[Email]" Passes="1" />
+        <Output Type="PhoneBusiness" Value="[PhoneBusiness]" Passes="1" />
+        <Output Type="PhoneMobile" Value="[PhoneMobile]" Passes="1" />
+        <Output Type="PhoneBusiness2" Value="[ContactPhone]" Passes="1" />
+        <Output Type="PhoneMobile2" Value="[ContactMobile]" Passes="1" />
+        <Output Type="ContactUrl" Value="[CrmContactUrl]/customers/[ContactId]" Passes="1" />
+      </Outputs>
+    </Scenario>
+
+    <Scenario Id="SearchContacts_Email" Type="REST">
+      <Request SkipIf="" Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;query=[SearchText]" MessagePasses="0" Message="" RequestContentType="" RequestEncoding="UrlEncoded" RequestType="Get" ResponseType="Json" />
+      <Rules>
+        <Rule Type="Any" Ethalon="">customers.id</Rule>
+      </Rules>
+      <Variables>
+        <Variable Name="ContactId" Path="customers.id"><Filter /></Variable>
+        <Variable Name="FirstName" Path="customers.firstname"><Filter /></Variable>
+        <Variable Name="LastName" Path="customers.lastname"><Filter /></Variable>
+        <Variable Name="CompanyName" Path="customers.business_name"><Filter /></Variable>
+        <Variable Name="Email" Path="customers.email"><Filter /></Variable>
+        <Variable Name="PhoneBusiness" Path="customers.phone"><Filter /></Variable>
+        <Variable Name="PhoneMobile" Path="customers.mobile"><Filter /></Variable>
+        <Variable Name="ContactPhone" Path="customers.contacts.phone"><Filter><Rule Type="Any" Ethalon="">customers.contacts.phone</Rule></Filter></Variable>
+        <Variable Name="ContactMobile" Path="customers.contacts.mobile"><Filter><Rule Type="Any" Ethalon="">customers.contacts.mobile</Rule></Filter></Variable>
+      </Variables>
+      <Outputs AllowEmpty="false">
+        <Output Type="EntityId" Value="[ContactId]" Passes="1" />
+        <Output Type="EntityType" Value="Person" Passes="0" />
+        <Output Type="FirstName" Value="[FirstName]" Passes="1" />
+        <Output Type="LastName" Value="[LastName]" Passes="1" />
+        <Output Type="CompanyName" Value="[CompanyName]" Passes="1" />
+        <Output Type="Email" Value="[Email]" Passes="1" />
+        <Output Type="PhoneBusiness" Value="[PhoneBusiness]" Passes="1" />
+        <Output Type="PhoneMobile" Value="[PhoneMobile]" Passes="1" />
+        <Output Type="PhoneBusiness2" Value="[ContactPhone]" Passes="1" />
+        <Output Type="PhoneMobile2" Value="[ContactMobile]" Passes="1" />
+        <Output Type="ContactUrl" Value="[CrmContactUrl]/customers/[ContactId]" Passes="1" />
+      </Outputs>
+    </Scenario>
+
+    <Scenario Id="SearchContacts_PhoneNumbers" Type="REST">
+      <Request SkipIf="" Url="[CrmApiUrl]/customers.json?api_key=[ApiKey]&amp;query=[SearchText]" MessagePasses="0" Message="" RequestContentType="" RequestEncoding="UrlEncoded" RequestType="Get" ResponseType="Json" />
+      <Rules>
+        <Rule Type="Any" Ethalon="">customers.id</Rule>
+      </Rules>
+      <Variables>
+        <Variable Name="ContactId" Path="customers.id"><Filter /></Variable>
+        <Variable Name="FirstName" Path="customers.firstname"><Filter /></Variable>
+        <Variable Name="LastName" Path="customers.lastname"><Filter /></Variable>
+        <Variable Name="CompanyName" Path="customers.business_name"><Filter /></Variable>
+        <Variable Name="Email" Path="customers.email"><Filter /></Variable>
+        <Variable Name="PhoneBusiness" Path="customers.phone"><Filter /></Variable>
+        <Variable Name="PhoneMobile" Path="customers.mobile"><Filter /></Variable>
+        <Variable Name="ContactPhone" Path="customers.contacts.phone"><Filter><Rule Type="Any" Ethalon="">customers.contacts.phone</Rule></Filter></Variable>
+        <Variable Name="ContactMobile" Path="customers.contacts.mobile"><Filter><Rule Type="Any" Ethalon="">customers.contacts.mobile</Rule></Filter></Variable>
+      </Variables>
+      <Outputs AllowEmpty="false">
+        <Output Type="EntityId" Value="[ContactId]" Passes="1" />
+        <Output Type="EntityType" Value="Person" Passes="0" />
+        <Output Type="FirstName" Value="[FirstName]" Passes="1" />
+        <Output Type="LastName" Value="[LastName]" Passes="1" />
+        <Output Type="CompanyName" Value="[CompanyName]" Passes="1" />
+        <Output Type="Email" Value="[Email]" Passes="1" />
+        <Output Type="PhoneBusiness" Value="[PhoneBusiness]" Passes="1" />
+        <Output Type="PhoneMobile" Value="[PhoneMobile]" Passes="1" />
+        <Output Type="PhoneBusiness2" Value="[ContactPhone]" Passes="1" />
+        <Output Type="PhoneMobile2" Value="[ContactMobile]" Passes="1" />
+        <Output Type="ContactUrl" Value="[CrmContactUrl]/customers/[ContactId]" Passes="1" />
+      </Outputs>
+    </Scenario>
+
+  </Scenarios>
+</Crm>
